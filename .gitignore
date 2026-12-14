@@ -1,0 +1,7 @@
+.env
+__pycache__/
+.venv/
+Games/relaciones.db*
+.env.*
+!.env.example
+RenderUpload/
