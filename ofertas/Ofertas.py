@@ -16,13 +16,17 @@ from Games.Games import transaction
 logger = logging.getLogger(__name__)
 
 
+def configured_channel():
+    return os.getenv("OFERTAS_CANAL", "Ofertas-Juegos").strip()
+
+
 def channel_for(guild):
-    value = os.getenv("OFERTAS_CANAL", "").strip().lstrip("#")
+    value = configured_channel().lstrip("#")
     if not value or guild is None:
         return None
     if value.isdecimal():
         return discord.utils.get(guild.text_channels, id=int(value))
-    matches = [c for c in guild.text_channels if c.name == value]
+    matches = [c for c in guild.text_channels if c.name.casefold() == value.casefold()]
     return matches[0] if len(matches) == 1 else None
 
 
@@ -55,7 +59,7 @@ class Ofertas(commands.Cog):
         self._appid_cache = {}
 
     async def cog_load(self):
-        if os.getenv("OFERTAS_CANAL", "").strip():
+        if configured_channel():
             self.detector.start()
 
     def cog_unload(self):
