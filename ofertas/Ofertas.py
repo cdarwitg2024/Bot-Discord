@@ -17,6 +17,14 @@ from Games.Games import transaction
 logger = logging.getLogger("discord.miku.ofertas")
 
 
+def steam_min_discount():
+    try:
+        value = int(os.getenv("STEAM_MIN_DISCOUNT", "85"))
+    except ValueError:
+        return 85
+    return value if 1 <= value <= 100 else 85
+
+
 def configured_channel():
     return os.getenv("OFERTAS_CANAL", "Ofertas-Juegos").strip()
 
@@ -306,7 +314,9 @@ class Ofertas(commands.Cog):
             return None
 
         info = entry.get("data") or {}
-        if info.get("is_free"):
+        if info.get("type") != "game":
+            return None
+        if info.get("is_free") and not info.get("price_overview"):
             price_info = {
                 "discount_percent": 0,
                 "final": 0,
@@ -328,6 +338,8 @@ class Ofertas(commands.Cog):
                     "final": overview.get("final"),
                     "initial": overview.get("initial"),
                     "currency": overview.get("currency"),
+                    "original_label": overview.get("initial_formatted"),
+                    "sale_label": overview.get("final_formatted"),
                     "is_free_to_play": False,
                 }
         self._price_cache[key] = (now, price_info)
@@ -456,7 +468,7 @@ class Ofertas(commands.Cog):
                 "reason": "dice 100% pero el precio final no es 0",
             }
 
-        if discount >= 85:
+        if discount >= steam_min_discount():
             return {
                 "auto_announce": True,
                 "kind": "game",
@@ -471,7 +483,7 @@ class Ofertas(commands.Cog):
             "kind": "game",
             "discount_percent": discount,
             "is_free": False,
-            "reason": f"descuento {discount}% por debajo del umbral de 85%",
+            "reason": f"descuento {discount}% por debajo del umbral de {steam_min_discount()}%",
         }
 
     def _parse_date(self, value, label):
@@ -522,7 +534,7 @@ class Ofertas(commands.Cog):
         elif end_date_str and end_date_str != "N/A":
             date_text = f" hasta **{end_date_str}**"
 
-        if not date_text:
+        if not date_text and not g.get("direct_steam"):
             date_text = " *(Hasta agotar existencias ⏰)*"
 
         worth_clean = None
@@ -540,6 +552,9 @@ class Ofertas(commands.Cog):
 
         tipo = "🎮 **Juego Completo**" if is_game else "📦 **DLC/Pack**"
         price_prefix = f"~~{worth_clean}~~ " if worth_clean else ""
+
+        if not is_free and g.get("sale_label"):
+            price_prefix += f"**{g['sale_label']}** · "
 
         embed = discord.Embed(
             title=title_clean,
@@ -576,7 +591,58 @@ class Ofertas(commands.Cog):
             and game.get("status", "").lower() == "active"
         ]
 
+    async def _steam_specials(self):
+        params = {"cc": os.getenv("STEAM_COUNTRY_CODE", "CL").lower(), "l": "spanish"}
+        url = "https://store.steampowered.com/api/featuredcategories/"
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+            async with session.get(url, params=params) as response:
+                response.raise_for_status()
+                return (await response.json())["specials"]["items"]
+
+    async def _featured_offers(self):
+        offers = []
+        for item in await self._steam_specials():
+            appid = item.get("id")
+            if not appid or item.get("type") != 0 or (item.get("discount_percent") or 0) < steam_min_discount():
+                continue
+            expiry = item.get("discount_expiration")
+            if expiry and expiry <= time.time():
+                continue
+            price = await self.get_steam_price(appid)
+            if not price:
+                continue
+            raw = {
+                "title": item["name"], "type": "game", "direct_steam": True,
+                "worth": price.get("original_label"),
+                "sale_label": price.get("sale_label"),
+                "end_date": datetime.fromtimestamp(expiry, timezone.utc).isoformat() if expiry else None,
+            }
+            decision = self._classify_offer(raw, price)
+            if decision["auto_announce"]:
+                offers.append({
+                    "appid": appid, "raw_data": raw, "source": "Steam",
+                    "discount_percent": decision["discount_percent"], "is_free": decision["is_free"],
+                })
+        return offers, True
+
     async def _fetch_steam_games(self):
+        results = await asyncio.gather(
+            self._featured_offers(), self._gamerpower_offers(), return_exceptions=True
+        )
+        by_app = {}
+        success = False
+        for source, result in zip(("Steam", "GamerPower"), results):
+            if isinstance(result, Exception):
+                logger.warning("Falló la consulta de %s: %s", source, result)
+                continue
+            games, ok = result
+            success |= ok
+            for game in games:
+                by_app.setdefault(str(game["appid"]), game)
+        offers = sorted(by_app.values(), key=lambda game: game["discount_percent"], reverse=True)
+        return offers, success
+
+    async def _gamerpower_offers(self):
         """Devuelve (ofertas_anunciables, consulta_exitosa)."""
         try:
             raw_offers = await self._fetch_gamerpower_steam()
@@ -614,7 +680,8 @@ class Ofertas(commands.Cog):
                 logger.info("[Steam] ⏭️ Omitida '%s': %s", title, decision["reason"])
                 continue
 
-            worth = game.get("worth", "N/A")
+            worth = price_info.get("original_label") or game.get("worth", "N/A")
+            game = dict(game, worth=worth, sale_label=price_info.get("sale_label"))
             offers.append({
                 "id": f"steam_{game.get('id')}",
                 "title": title,
@@ -643,7 +710,7 @@ class Ofertas(commands.Cog):
             reverse=True,
         )
         if not offers:
-            logger.info("[Steam] ℹ️ Consulta exitosa, pero ninguna oferta superó la verificación.")
+            logger.info("[GamerPower] Ninguna oferta de Steam superó la verificación.")
         else:
             logger.info("[Steam] ✅ %d oferta(s) verificadas y anunciables.", len(offers))
         return offers, True
@@ -984,7 +1051,7 @@ class Ofertas(commands.Cog):
 
     @commands.command(name="steamfree", aliases=["steamgratis"])
     async def steam_free_games(self, ctx):
-        """Busca nuevos descuentos verificados del 85 al 100 % en Steam."""
+        """Busca nuevos descuentos verificados en Steam según el mínimo configurado."""
         await self.check_now(ctx, "Steam")
 
     @commands.command(name="epicfree", aliases=["epicgratis"])

@@ -79,3 +79,35 @@ class OffersTest(unittest.IsolatedAsyncioTestCase):
         self.channel.read = False
         await self.cog.scan([self.channel])
         self.assertFalse(self.channel.messages)
+
+
+class SteamSourcesTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.enterContext(patch.dict("os.environ", STEAM_MIN_DISCOUNT="85"))
+        self.cog = Ofertas(None)
+        self.item = dict(type=0, id=70, name="Half-Life", discount_percent=90)
+        self.cog._steam_specials = AsyncMock(return_value=[self.item])
+        self.price = dict(discount_percent=90, final=100, sale_label="CLP$ 1.000")
+        self.cog.get_steam_price = AsyncMock(return_value=self.price)
+        self.cog._gamerpower_offers = AsyncMock(return_value=([dict(appid="70", discount_percent=90)], True))
+
+    async def test_duplicate_app_and_fallback(self):
+        games, ok = await self.cog._fetch_steam_games()
+        self.assertTrue(ok)
+        self.assertEqual([game["source"] for game in games], ["Steam"])
+        self.cog._steam_specials.side_effect = TimeoutError()
+        with self.assertLogs("discord.miku.ofertas", level="WARNING"):
+            games, ok = await self.cog._fetch_steam_games()
+        self.assertTrue(ok)
+        self.assertEqual(games[0]["appid"], "70")
+
+    async def test_discount_and_expiry(self):
+        self.cog._gamerpower_offers.return_value = ([], False)
+        self.price["discount_percent"] = 80
+        self.assertEqual(await self.cog._fetch_steam_games(), ([], True))
+        with patch.dict("os.environ", STEAM_MIN_DISCOUNT="75"):
+            count, embeds = await self.cog.prepare("Steam")
+            self.assertEqual(count, 1)
+            self.assertIn("CLP$ 1.000", embeds[0][1].description)
+            self.item["discount_expiration"] = 1
+            self.assertEqual(await self.cog._fetch_steam_games(), ([], True))
