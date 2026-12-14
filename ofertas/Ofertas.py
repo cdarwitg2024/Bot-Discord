@@ -5,6 +5,7 @@ import os
 import re
 import time
 import urllib.parse
+import unicodedata
 from datetime import datetime, timezone
 
 import aiohttp
@@ -30,26 +31,53 @@ def channel_for(guild):
     return matches[0] if len(matches) == 1 else None
 
 
-def delivery(server, key, action):
-    # Reserva temporal para que dos instancias no anuncien la misma oferta.
-    now = int(time.time())
+def normalize(text):
+    text = unicodedata.normalize("NFKD", text.casefold())
+    text = "".join(c for c in text if not unicodedata.combining(c))
+    return " ".join(re.findall(r"[^\W_]+", text))
+
+
+def product_links(text):
+    # No equiparar enlaces genéricos al catálogo de juegos gratis.
+    return set(re.findall(
+        r"(?:store\.steampowered\.com/app/|steam://store/)(\d+)\b"
+        r"|store\.epicgames\.com/(?:[\w-]+/)?p/([\w-]+)"
+        r"|gamerpower\.com/open/([\w-]+)", text.casefold()
+    ))
+
+
+def mentioned(message, pending):
+    parts = [message.content or ""]
+    for embed in message.embeds:
+        parts.extend([embed.title or "", embed.description or "", embed.url or ""])
+        for field in embed.fields:
+            parts.extend([field.name, field.value])
+    links = product_links("\n".join(parts))
+    texts = [normalize(re.sub(r"https?://\S+", "", part)) for part in parts]
+    for name, (_, _, urls) in list(pending.items()):
+        if links & urls or any(
+            f" {name} " in f" {text} "
+            for text in texts
+        ):
+            del pending[name]
+
+
+def reserve(channel_id, token, release=False):
+    # Solo coordina procesos concurrentes. El historial decide qué publicar.
     with transaction() as db:
         db.execute("""
-            CREATE TABLE IF NOT EXISTS ofertas_envios (
-                servidor BIGINT, oferta TEXT, reserva BIGINT NOT NULL,
-                PRIMARY KEY (servidor, oferta)
+            CREATE TABLE IF NOT EXISTS ofertas_revision (
+                canal BIGINT PRIMARY KEY, token BIGINT NOT NULL
             )
         """)
-        if action == "claim":
-            return db.execute("""
-                INSERT INTO ofertas_envios VALUES (?, ?, ?)
-                ON CONFLICT (servidor, oferta) DO UPDATE SET reserva=excluded.reserva
-                WHERE ofertas_envios.reserva > 0 AND ofertas_envios.reserva < ?
-            """, (server, key, now + 600, now)).rowcount == 1
-        if action == "sent":
-            db.execute("UPDATE ofertas_envios SET reserva=0 WHERE servidor=? AND oferta=?", (server, key))
-        elif action == "retry":
-            db.execute("DELETE FROM ofertas_envios WHERE servidor=? AND oferta=? AND reserva>0", (server, key))
+        if release:
+            db.execute("DELETE FROM ofertas_revision WHERE canal=? AND token=?", (channel_id, token))
+            return
+        return db.execute("""
+            INSERT INTO ofertas_revision VALUES (?, ?)
+            ON CONFLICT (canal) DO UPDATE SET token=excluded.token
+            WHERE ofertas_revision.token < ?
+        """, (channel_id, token, token - 600_000_000_000)).rowcount == 1
 
 
 class Ofertas(commands.Cog):
@@ -100,56 +128,87 @@ class Ofertas(commands.Cog):
 
     async def scan(self, channels, stores=("Steam", "Epic")):
         logger.info("Revisando %s en %d canal(es)", ", ".join(stores), len(channels))
-        return await asyncio.gather(*(self.publish(store, channels) for store in stores))
+        results = await asyncio.gather(*(self.prepare(store) for store in stores))
+        pending = {}
+        summaries = []
+        for store, (count, offers) in zip(stores, results):
+            summaries.append(f"{store}: {count} ofertas activas." if count is not None
+                             else f"{store}: consulta fallida.")
+            for name, embed, links in offers:
+                pending.setdefault(name, (store, embed, links))
+        if pending:
+            for channel in channels:
+                try:
+                    summaries.append(await self.publish(channel, pending.copy()))
+                except Exception:
+                    logger.exception("No se pudo revisar el canal %s", channel.id)
+                    summaries.append("Error al revisar el canal. Comprueba el historial y los permisos.")
+        logger.info(" ".join(summaries))
+        return summaries
 
-    async def publish(self, store, channels):
+    async def prepare(self, store):
         try:
             fetch = self._fetch_steam_games if store == "Steam" else self._fetch_epic_free_games
             games, ok = await fetch()
             if not ok:
-                return f"{store}: consulta fallida."
+                return None, []
         except Exception:
             logger.exception("Consulta fallida de %s", store)
-            return f"{store}: consulta fallida."
-        sent = errors = 0
+            return None, []
+        offers = []
         for game in games:
             try:
                 if store == "Steam":
-                    embed, _ = await self.clean_giveaway_embed(
+                    embed, url = await self.clean_giveaway_embed(
                         game["raw_data"], game["discount_percent"], True, game["is_free"], game["appid"]
                     )
-                    key = f"steam:{game['id']}"
                 else:
                     embed = await self.create_epic_embed(game)
-                    end = game.get("end_date")
-                    date = end.date().isoformat() if end else game["id"]
-                    key = f"epic:{self._normalize_title(game['title'])}:{date}"
-                if not embed:
-                    errors += 1
-                    continue
+                    url = game.get("store_url")
+                if embed and (name := normalize(embed.title or "")):
+                    offers.append((name, embed, product_links(url or "")))
             except Exception:
-                errors += 1
                 logger.exception("Oferta inválida de %s", store)
-                continue
-            for channel in channels:
-                try:
-                    server = channel.guild.id
-                    if not await asyncio.to_thread(delivery, server, key, "claim"):
-                        continue
-                    try:
-                        await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
-                    except Exception:
-                        await asyncio.to_thread(delivery, server, key, "retry")
-                        raise
-                    await asyncio.to_thread(delivery, server, key, "sent")
-                    sent += 1
-                except Exception:
-                    errors += 1
-                    logger.exception("Error al anunciar %s en %s", store, channel.id)
+        return len(games), offers
 
-        summary = f"{store}: {len(games)} ofertas activas, {sent} avisos nuevos, {errors} errores."
-        logger.info(summary)
-        return summary
+    async def publish(self, channel, pending):
+        perms = channel.permissions_for(channel.guild.me)
+        if not (perms.view_channel and perms.read_message_history):
+            logger.warning("Falta permiso para leer el historial de %s", channel.id)
+            return "Necesito Ver canal y Leer el historial de mensajes para evitar duplicados."
+        token = time.time_ns()
+        if not await asyncio.to_thread(reserve, channel.id, token):
+            return "Ya hay una revisión en curso."
+        try:
+            # Una pasada compartida por las dos tiendas. No guardar mensajes de usuarios.
+            newest = discord.Object(id=discord.utils.time_snowflake(datetime.now(timezone.utc)))
+            first = True
+            async for msg in channel.history(limit=None):
+                if first:
+                    newest = msg
+                    first = False
+                mentioned(msg, pending)
+                if not pending:
+                    return "Todos los juegos ya se mencionaron en este canal."
+            sent = 0
+            errors = 0
+            for name in list(pending):
+                # También cubrir mensajes recibidos durante una revisión larga.
+                async for msg in channel.history(limit=None, after=newest, oldest_first=True):
+                    newest = msg
+                    mentioned(msg, pending)
+                if name not in pending:
+                    continue
+                store, embed, _ = pending.pop(name)
+                try:
+                    newest = await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+                    sent += 1
+                except discord.HTTPException:
+                    logger.exception("Error al anunciar %s en %s", store, channel.id)
+                    errors += 1
+            return f"Avisos nuevos: {sent}. Errores: {errors}."
+        finally:
+            await asyncio.to_thread(reserve, channel.id, token, True)
 
     async def check_now(self, ctx, *stores):
         async with ctx.typing():
@@ -436,7 +495,7 @@ class Ofertas(commands.Cog):
             title,
             flags=re.IGNORECASE,
         ).strip()
-        title_clean = title_clean.replace("Giveaway", "").replace("Free", "").strip()
+        title_clean = title_clean.replace("Giveaway", "").strip()
 
         worth = g.get("worth", "N/A")
         claim_url = g.get("open_giveaway_url")
