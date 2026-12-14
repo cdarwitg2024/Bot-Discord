@@ -16,7 +16,12 @@ intents.message_content = True
 intents.voice_states = False
 
 
-bot = commands.Bot(command_prefix="!", intents=intents)
+class MikuBot(commands.Bot):
+    async def setup_hook(self):
+        await self.load_extension("ofertas.Ofertas")
+
+
+bot = MikuBot(command_prefix="!", intents=intents)
 Chat.register(bot)
 bot.add_command(Resumen.resumen)
 bot.add_command(Reuniones.reunion)

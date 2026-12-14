@@ -1,214 +1,126 @@
-import os
-import json
-import aiohttp
-import urllib.parse
-import discord
-import re
-import tempfile
-import threading
-import time
-import logging
-from discord.ext import commands, tasks
-from datetime import datetime, timezone
+"""Ofertas de Steam y Epic en un canal por servidor."""
 import asyncio
+import logging
+import os
+import re
+import time
+import urllib.parse
+from datetime import datetime, timezone
+
+import aiohttp
+import discord
+from discord.ext import commands, tasks
+
+from Games.Games import transaction
 
 logger = logging.getLogger(__name__)
 
-STATE_VERSION = 2
 
-class Steam(commands.Cog):
-    """Módulo para detectar y mostrar juegos gratis en Steam"""
+def channel_for(guild):
+    value = os.getenv("OFERTAS_CANAL", "").strip().lstrip("#")
+    if not value or guild is None:
+        return None
+    if value.isdecimal():
+        return discord.utils.get(guild.text_channels, id=int(value))
+    matches = [c for c in guild.text_channels if c.name == value]
+    return matches[0] if len(matches) == 1 else None
 
-    def __init__(self, bot, start_scheduler=True, database_path=None):
+
+def delivery(server, key, action):
+    # Reserva temporal para que dos instancias no anuncien la misma oferta.
+    now = int(time.time())
+    with transaction() as db:
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS ofertas_envios (
+                servidor BIGINT, oferta TEXT, reserva BIGINT NOT NULL,
+                PRIMARY KEY (servidor, oferta)
+            )
+        """)
+        if action == "claim":
+            return db.execute("""
+                INSERT INTO ofertas_envios VALUES (?, ?, ?)
+                ON CONFLICT (servidor, oferta) DO UPDATE SET reserva=excluded.reserva
+                WHERE ofertas_envios.reserva > 0 AND ofertas_envios.reserva < ?
+            """, (server, key, now + 600, now)).rowcount == 1
+        if action == "sent":
+            db.execute("UPDATE ofertas_envios SET reserva=0 WHERE servidor=? AND oferta=?", (server, key))
+        elif action == "retry":
+            db.execute("DELETE FROM ofertas_envios WHERE servidor=? AND oferta=? AND reserva>0", (server, key))
+
+
+class Ofertas(commands.Cog):
+    def __init__(self, bot):
         self.bot = bot
-        self.database_path = database_path or "data/steam_giveaways.json"
-        self.juegos_actuales = []
-        self._scan_lock = asyncio.Lock()
-        self._state_lock = threading.RLock()
         self._price_cache = {}
         self._appid_cache = {}
-        self._state = self._load_state()
-        if not self._save_state():
-            logger.error("[Steam] No se pudo guardar el estado inicial.")
 
-        if start_scheduler:
-            self.giveaway_detector.start()
-
-    @property
-    def notificados(self):
-        """IDs ya anunciados o suprimidos por la migración (solo informativo)."""
-        with self._state_lock:
-            ids = set(self._state.get("legacy_ids", []))
-            for offers in self._state.get("delivered", {}).values():
-                ids.update(offers)
-            return sorted(ids)
-
-    def _normalize_offer_id(self, value):
-        text = str(value).strip()
-        if not text:
-            return ""
-        if text.startswith("steam_"):
-            return text
-        if text.isdigit():
-            return f"steam_{text}"
-        return text
-
-    def _new_state(self, baseline_done=True):
-        return {
-            "version": STATE_VERSION,
-            "legacy_ids": [],
-            "delivered": {},
-            "baseline_done": baseline_done,
-            "updated_at": datetime.now(timezone.utc).isoformat(),
-        }
-
-    def _load_state(self):
-        """
-        Política de migración del formato anterior:
-        la lista global antigua no sabe qué servidor recibió cada oferta. Se
-        convierte en ``legacy_ids`` y el primer escaneo exitoso toma todas las
-        ofertas activas como línea base; no se anuncian. Solo las ofertas que
-        aparezcan después se entregan por servidor.
-        """
-        if not os.path.exists(self.database_path):
-            return self._new_state(baseline_done=True)
-
-        try:
-            with open(self.database_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-        except Exception:
-            logger.exception("[Steam] No se pudo leer el estado; se migrará sin anuncios viejos.")
-            return self._new_state(baseline_done=False)
-
-        if isinstance(data, list):
-            legacy = {self._normalize_offer_id(item) for item in data if self._normalize_offer_id(item)}
-            state = self._new_state(baseline_done=False)
-            state["legacy_ids"] = sorted(legacy)
-            logger.info(
-                "[Steam] Migrando estado global antiguo: %d IDs; se aplicará línea base en el próximo escaneo.",
-                len(legacy),
-            )
-            return state
-
-        if isinstance(data, dict):
-            delivered = {}
-            raw_delivered = data.get("delivered", {})
-            if isinstance(raw_delivered, dict):
-                for guild_id, offers in raw_delivered.items():
-                    if isinstance(offers, dict):
-                        delivered[str(guild_id)] = {
-                            self._normalize_offer_id(offer_id): str(timestamp)
-                            for offer_id, timestamp in offers.items()
-                            if self._normalize_offer_id(offer_id)
-                        }
-                    elif isinstance(offers, list):
-                        delivered[str(guild_id)] = {
-                            self._normalize_offer_id(offer_id): ""
-                            for offer_id in offers
-                            if self._normalize_offer_id(offer_id)
-                        }
-
-            raw_legacy = data.get("legacy_ids", data.get("notificados", []))
-            legacy = {
-                self._normalize_offer_id(item)
-                for item in raw_legacy
-                if self._normalize_offer_id(item)
-            }
-            baseline_done = data.get("baseline_done")
-            if baseline_done is None:
-                baseline_done = bool(delivered)
-
-            state = self._new_state(baseline_done=bool(baseline_done))
-            state["legacy_ids"] = sorted(legacy)
-            state["delivered"] = delivered
-            return state
-
-        logger.error("[Steam] Formato de estado desconocido; se usará línea base para evitar anuncios viejos.")
-        return self._new_state(baseline_done=False)
-
-    def _save_state(self):
-        """Escribe el estado completo mediante archivo temporal y os.replace()."""
-        with self._state_lock:
-            self._state["version"] = STATE_VERSION
-            self._state["updated_at"] = datetime.now(timezone.utc).isoformat()
-            directory = os.path.dirname(self.database_path) or "."
-            temp_path = None
-            try:
-                os.makedirs(directory, exist_ok=True)
-                fd, temp_path = tempfile.mkstemp(
-                    prefix=f"{os.path.basename(self.database_path)}.",
-                    suffix=".tmp",
-                    dir=directory,
-                )
-                with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    json.dump(self._state, f, ensure_ascii=False, indent=2)
-                    f.flush()
-                    os.fsync(f.fileno())
-                os.replace(temp_path, self.database_path)
-                return True
-            except Exception:
-                logger.exception("[Steam] Error guardando el estado.")
-                if temp_path:
-                    try:
-                        os.unlink(temp_path)
-                    except OSError:
-                        pass
-                return False
-
-    def _apply_baseline(self, games):
-        """Marca las ofertas activas actuales como línea base y no las anuncia."""
-        current_ids = {
-            self._normalize_offer_id(game.get("id"))
-            for game in games
-            if self._normalize_offer_id(game.get("id"))
-        }
-        with self._state_lock:
-            self._state["legacy_ids"] = sorted(set(self._state.get("legacy_ids", [])) | current_ids)
-            self._state["baseline_done"] = True
-        self._save_state()
-        logger.info(
-            "[Steam] Migración: %d ofertas activas tomadas como línea base; no se anunciarán.",
-            len(current_ids),
-        )
-
-    def _mark_delivered(self, guild_id, offer_id):
-        with self._state_lock:
-            guild_key = str(guild_id)
-            self._state["delivered"].setdefault(guild_key, {})[offer_id] = datetime.now(timezone.utc).isoformat()
-        if not self._save_state():
-            logger.error("[Steam] Envío realizado pero no se pudo persistir el estado.")
-
-    def _guild_has_delivery(self, guild_id, offer_id):
-        with self._state_lock:
-            return offer_id in self._state.get("delivered", {}).get(str(guild_id), {})
-
-    def _is_legacy(self, offer_id):
-        with self._state_lock:
-            return offer_id in set(self._state.get("legacy_ids", []))
-
-    def _find_channel(self, guild):
-        for name in ("juegos-steam", "juegos steam"):
-            channel = discord.utils.get(guild.text_channels, name=name)
-            if channel:
-                return channel
-        return None
+    async def cog_load(self):
+        if os.getenv("OFERTAS_CANAL", "").strip():
+            self.detector.start()
 
     def cog_unload(self):
-        self.giveaway_detector.cancel()
+        self.detector.cancel()
 
-    @commands.Cog.listener()
-    async def on_ready(self):
-        print("✅ El Cog 'Steam' se ha cargado correctamente.")
-        print(f"   🎮 Monitorizando juegos 100% GRATIS y ofertas destacadas en Steam")
-        print(f"   📢 Canal de notificaciones: juegos-steam")
-        print(f"   ⏰ Escaneo automático cada 1 hora")
-        print(f"   📊 {len(self.notificados)} juegos ya notificados previamente")
-        print(f"   💡 Usa !steamfree para ver los juegos gratis actuales")
-        
+    async def cog_check(self, ctx):
+        channel = channel_for(ctx.guild)
+        if not channel or ctx.channel.id != channel.id:
+            await ctx.send("Usa el canal de ofertas." if channel else "El canal de ofertas aún no está configurado.")
+            return False
+        return True
+
+    @tasks.loop(hours=1)
+    async def detector(self):
         await self.bot.wait_until_ready()
-        await asyncio.sleep(5)
-        print("[Steam] 🔍 Escaneo inicial al iniciar el bot...")
-        await self._check_and_notify_games()
+        channels = [c for g in self.bot.guilds if (c := channel_for(g))]
+        if channels:
+            await asyncio.gather(self.publish("Steam", channels), self.publish("Epic", channels))
+
+    async def publish(self, store, channels):
+        try:
+            fetch = self._fetch_steam_games if store == "Steam" else self._fetch_epic_free_games
+            games, ok = await fetch()
+            if not ok:
+                return
+        except Exception:
+            logger.exception("Consulta fallida de %s", store)
+            return
+        for game in games:
+            try:
+                if store == "Steam":
+                    embed, _ = await self.clean_giveaway_embed(
+                        game["raw_data"], game["discount_percent"], True, game["is_free"], game["appid"]
+                    )
+                    key = f"steam:{game['id']}"
+                else:
+                    embed = await self.create_epic_embed(game)
+                    end = game.get("end_date")
+                    date = end.date().isoformat() if end else game["id"]
+                    key = f"epic:{self._normalize_title(game['title'])}:{date}"
+                if not embed:
+                    continue
+            except Exception:
+                logger.exception("Oferta inválida de %s", store)
+                continue
+            for channel in channels:
+                try:
+                    server = channel.guild.id
+                    if not await asyncio.to_thread(delivery, server, key, "claim"):
+                        continue
+                    try:
+                        await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+                    except Exception:
+                        await asyncio.to_thread(delivery, server, key, "retry")
+                        raise
+                    await asyncio.to_thread(delivery, server, key, "sent")
+                except Exception:
+                    logger.exception("Error al anunciar %s en %s", store, channel.id)
+
+    @commands.command(name="ofertas")
+    @commands.cooldown(1, 60, commands.BucketType.guild)
+    async def ofertas(self, ctx):
+        """Consulta las dos tiendas sin modificar los avisos automáticos."""
+        await self.steam_free_games(ctx)
+        await self.epic_free_games(ctx)
 
     @staticmethod
     def _normalize_title_for_match(text):
@@ -637,111 +549,339 @@ class Steam(commands.Cog):
             logger.info("[Steam] ✅ %d oferta(s) verificadas y anunciables.", len(offers))
         return offers, True
 
-    async def get_steam_games(self):
-        """Compatibilidad: devuelve solo la lista de ofertas verificadas."""
-        games, _ = await self._fetch_steam_games()
-        return games
+    def _normalize_title(self, title):
+        """Normaliza el título para comparar juegos"""
+        # Eliminar "(Epic Games) Giveaway" y similares
+        clean = re.sub(r"\(Epic Games\) Giveaway", "", title, flags=re.IGNORECASE)
+        clean = re.sub(r"Giveaway", "", clean, flags=re.IGNORECASE)
+        clean = re.sub(r"\(Epic Games\)", "", clean, flags=re.IGNORECASE)
+        clean = clean.strip()
+        return clean.lower()
 
-    async def _check_and_notify_games(self):
+    def _parse_gamerpower_date(self, value, label):
+        if not value or value == "N/A":
+            return None
+        try:
+            if " " in value:
+                parsed = datetime.strptime(value, "%Y-%m-%d %H:%M:%S")
+                return parsed.replace(tzinfo=timezone.utc)
+            return datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except Exception as exc:
+            logger.warning("[GamerPower] No se pudo interpretar %s '%s': %s", label, value, exc)
+            return None
+
+    async def _fetch_epic_free_games(self):
         """
-        Escanea y entrega por servidor. El estado se registra solo después de un
-        channel.send exitoso; un canal ausente o un fallo queda pendiente.
-        El lock impide duplicados si dos escaneos se solapan.
+        Consulta ambas fuentes y devuelve (juegos, consulta_exitosa).
+        Una fuente caída no descarta los resultados válidos de la otra.
         """
-        async with self._scan_lock:
-            giveaways, query_ok = await self._fetch_steam_games()
-            if not query_ok:
-                return
+        todos_los_juegos = {}
+        gamerpower_ok = False
+        epic_ok = False
 
-            self.juegos_actuales = giveaways
-
-            if not self._state.get("baseline_done"):
-                self._apply_baseline(giveaways)
-                return
-
-            if not giveaways:
-                logger.info("[Steam] ℹ️ No hay ofertas verificadas disponibles en este momento.")
-                return
-
-            enviados = 0
-            for game in giveaways:
-                offer_id = self._normalize_offer_id(game.get("id"))
-                if not offer_id:
-                    logger.warning("[Steam] ⚠️ Oferta sin ID; se omite: %s", game.get("title"))
-                    continue
-                if self._is_legacy(offer_id):
-                    continue
-
-                discount = game.get("discount_percent")
-                is_free = bool(game.get("is_free")) and discount == 100
-                if not is_free and (discount is None or discount < 85):
-                    logger.warning(
-                        "[Steam] ⏭️ Omitida '%s': no cumple el umbral de 85%% ni es gratis confirmado.",
-                        game.get("title"),
-                    )
-                    continue
-
-                embed, _ = await self.clean_giveaway_embed(
-                    game.get("raw_data", {}),
-                    discount,
-                    True,
-                    is_free,
-                    appid=game.get("appid"),
-                )
-                if not embed:
-                    logger.error("[Steam] ❌ No se pudo construir el anuncio de %s; queda pendiente.", offer_id)
-                    continue
-
-                if is_free:
-                    content = "📢 **¡NUEVO JUEGO 100% GRATIS EN STEAM!** @everyone"
-                else:
-                    content = f"🔥 **¡NUEVA OFERTA DESTACADA EN STEAM!** {discount:.0f}% de descuento @everyone"
-
-                for guild in list(self.bot.guilds):
-                    if self._guild_has_delivery(guild.id, offer_id):
-                        continue
-
-                    channel = self._find_channel(guild)
-                    if not channel:
-                        logger.warning(
-                            "[Steam] ⚠️ No hay canal en %s; la oferta %s queda pendiente.",
-                            guild.name,
-                            offer_id,
-                        )
-                        continue
-
-                    try:
-                        await channel.send(content=content, embed=embed)
-                    except Exception:
-                        logger.exception(
-                            "[Steam] ❌ Falló el envío de %s en %s; queda pendiente.",
-                            offer_id,
-                            guild.name,
-                        )
-                        continue
-
-                    self._mark_delivered(guild.id, offer_id)
-                    enviados += 1
-                    logger.info(
-                        "[Steam] ✅ Notificación enviada en %s -> %s",
-                        guild.name,
-                        channel.name,
-                    )
-
-            if enviados:
-                logger.info("[Steam] ✅ %d envío(s) realizados en este escaneo.", enviados)
+        logger.info("[Epic Games] 🔍 Buscando en GamerPower...")
+        try:
+            gamerpower_games = await self.get_gamerpower_games()
+            gamerpower_ok = True
+            if gamerpower_games:
+                logger.info("[Epic Games] ✅ GamerPower: %d promociones válidas.", len(gamerpower_games))
             else:
-                logger.info("[Steam] ℹ️ Sin envíos nuevos; las ofertas pendientes se reintentarán.")
+                logger.info("[Epic Games] ℹ️ GamerPower respondió correctamente sin promociones de Epic.")
+            for game in gamerpower_games:
+                key = self._normalize_title(game.get("title", ""))
+                if key:
+                    todos_los_juegos[key] = game
+        except Exception as exc:
+            logger.error("[Epic Games] ❌ Consulta a GamerPower fallida: %s", exc)
 
-    @tasks.loop(hours=1)
-    async def giveaway_detector(self):
-        await self.bot.wait_until_ready()
-        print("[Steam] 🔍 Escaneo automático cada hora...")
-        await self._check_and_notify_games()
+        logger.info("[Epic Games] 🔍 Buscando en API de Epic...")
+        try:
+            epic_games = await self.get_epic_api_games()
+            epic_ok = True
+            if epic_games:
+                logger.info("[Epic Games] ✅ Epic API: %d promociones válidas.", len(epic_games))
+            else:
+                logger.info("[Epic Games] ℹ️ Epic API respondió correctamente sin promociones.")
+            for game in epic_games:
+                key = self._normalize_title(game.get("title", ""))
+                if key:
+                    todos_los_juegos[key] = game
+        except Exception as exc:
+            logger.error("[Epic Games] ❌ Consulta a Epic API fallida: %s", exc)
 
-    def save_database(self):
-        """Compatibilidad: guarda el estado per-servidor de forma atómica."""
-        return self._save_state()
+        if not gamerpower_ok and not epic_ok:
+            logger.error("[Epic Games] ❌ Ambas consultas fallaron; no hay resultados que mostrar.")
+            return [], False
+
+        free_games = list(todos_los_juegos.values())
+        if free_games:
+            logger.info("[Epic Games] ✅ Total combinado: %d juegos 100%% GRATIS.", len(free_games))
+        else:
+            logger.info("[Epic Games] ℹ️ Consulta exitosa sin promociones activas en las fuentes que respondieron.")
+        return free_games, True
+
+    async def get_gamerpower_games(self):
+        """
+        Obtiene juegos gratis de Epic desde GamerPower API.
+        Lanza excepción si la consulta falla; una lista vacía es una consulta exitosa.
+        """
+        url = "https://www.gamerpower.com/api/giveaways"
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url, timeout=15) as response:
+                response.raise_for_status()
+                data = await response.json()
+
+        if not isinstance(data, list):
+            raise ValueError("GamerPower devolvió un formato inesperado")
+
+        free_games = []
+        for game in data:
+            platform = game.get("platforms", "").lower()
+            status = game.get("status", "").lower()
+            if "epic" not in platform or status != "active" or game.get("type", "").lower() != "game":
+                continue
+            end = self._parse_gamerpower_date(game.get("end_date"), "end_date")
+            if end and end <= datetime.now(timezone.utc):
+                continue
+
+            worth = game.get("worth", "N/A")
+            if worth == "N/A" or worth == "":
+                worth = "Gratis"
+
+            free_games.append({
+                "id": f"gp_{game.get('id')}",
+                "title": game.get("title", "Juego sin título"),
+                "description": game.get("description", "Sin descripción disponible"),
+                "original_price": worth,
+                "store_url": game.get("open_giveaway_url", ""),
+                "banner_image": game.get("image") or game.get("thumbnail"),
+                "thumbnail_image": game.get("thumbnail") or game.get("image"),
+                "start_date": self._parse_gamerpower_date(game.get("start_date"), "start_date"),
+                "end_date": self._parse_gamerpower_date(game.get("end_date"), "end_date"),
+                "raw_data": game,
+                "source": "GamerPower",
+            })
+        return free_games
+
+    async def get_epic_api_games(self):
+        """
+        Consulta la API oficial de Epic por su nombre de dominio. aiohttp valida
+        el certificado y el hostname; no se reemplaza el dominio por una IP.
+        """
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "Accept": "application/json",
+            "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
+        }
+        timeout = aiohttp.ClientTimeout(total=30, connect=10)
+        url = "https://store-site-backend-static.ak.epicgames.com/freeGamesPromotions"
+
+        async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+            async with session.get(url) as response:
+                response.raise_for_status()
+                data = await response.json()
+
+        games = data.get("data", {}).get("Catalog", {}).get("searchStore", {}).get("elements", [])
+        if not isinstance(games, list):
+            raise ValueError("Epic API devolvió un formato inesperado")
+
+        todos_los_juegos = {}
+        for game in games:
+            if not self._is_game_free_100(game) or game.get("offerType") in {"DLC", "ADD_ON"}:
+                continue
+            game_info = self._process_game_data(game)
+            if not game_info or not game_info.get("end_date") or game_info["end_date"] <= datetime.now(timezone.utc):
+                continue
+            game_info["source"] = "Epic API"
+            key = self._normalize_title(game_info.get("title", ""))
+            if key:
+                todos_los_juegos[key] = game_info
+        return list(todos_los_juegos.values())
+
+    def _is_game_free_100(self, game_data):
+        """Verifica si un juego está 100% GRATIS"""
+        try:
+            price = game_data.get("price", {})
+            if not price:
+                return False
+
+            total_price = price.get("totalPrice", {})
+
+            discount_price = total_price.get("discountPrice")
+            final_price = total_price.get("finalPrice")
+
+            fmt_price = total_price.get("fmtPrice", {})
+            discount_price_str = fmt_price.get("discountPrice")
+            final_price_str = fmt_price.get("finalPrice")
+
+            for price_val in [discount_price, discount_price_str]:
+                if price_val is not None:
+                    try:
+                        if float(price_val) == 0:
+                            return True
+                    except (ValueError, TypeError):
+                        if str(price_val).strip() == "0":
+                            return True
+
+            for price_val in [final_price, final_price_str]:
+                if price_val is not None:
+                    try:
+                        if float(price_val) == 0:
+                            return True
+                    except (ValueError, TypeError):
+                        if str(price_val).strip() == "0":
+                            return True
+
+            return False
+
+        except Exception as e:
+            return False
+
+    def _process_game_data(self, game_data):
+        """Procesa los datos del juego de Epic"""
+        try:
+            title = game_data.get("title", "Juego sin título")
+            description = game_data.get("description", "Sin descripción disponible")
+
+            product_slug = game_data.get("productSlug", "")
+            if product_slug:
+                store_url = f"https://store.epicgames.com/es/p/{product_slug}"
+            else:
+                store_url = "https://store.epicgames.com/es/free-games"
+
+            price = game_data.get("price", {})
+            total_price = price.get("totalPrice", {})
+            original_price = total_price.get("fmtPrice", {}).get("originalPrice", "N/A")
+
+            key_images = game_data.get("keyImages", [])
+            banner_image = None
+            thumbnail_image = None
+
+            for img in key_images:
+                img_type = img.get("type", "")
+                if img_type == "DieselStoreFrontWide" and not banner_image:
+                    banner_image = img.get("url")
+                elif img_type == "Thumbnail" and not thumbnail_image:
+                    thumbnail_image = img.get("url")
+                elif img_type == "OfferImageWide" and not banner_image:
+                    banner_image = img.get("url")
+
+            if not banner_image and key_images:
+                banner_image = key_images[0].get("url")
+
+            promotions = game_data.get("promotions", {})
+            promotional_offers = promotions.get("promotionalOffers", [])
+
+            end_date = None
+            start_date = None
+            if promotional_offers:
+                for offer in promotional_offers:
+                    for promo in offer.get("promotionalOffers", []):
+                        start = promo.get("startDate")
+                        end = promo.get("endDate")
+                        if end:
+                            try:
+                                end_date = datetime.fromisoformat(end.replace('Z', '+00:00'))
+                            except:
+                                pass
+                        if start:
+                            try:
+                                start_date = datetime.fromisoformat(start.replace('Z', '+00:00'))
+                            except:
+                                pass
+                        if end_date and start_date:
+                            break
+                    if end_date and start_date:
+                        break
+
+            return {
+                "id": game_data.get("id"),
+                "title": title,
+                "description": description,
+                "original_price": original_price,
+                "store_url": store_url,
+                "banner_image": banner_image,
+                "thumbnail_image": thumbnail_image,
+                "start_date": start_date,
+                "end_date": end_date,
+                "raw_data": game_data
+            }
+
+        except Exception as e:
+            print(f"[Epic Games Process] Error: {e}")
+            return None
+
+    async def create_epic_embed(self, game_info):
+        """Crea un embed para Epic Games"""
+        try:
+            embed_color = 0x2A2A2A
+
+            # 🔥 Limpiar el título si tiene "(Epic Games) Giveaway"
+            title = game_info["title"]
+            title = re.sub(r"\(Epic Games\) Giveaway", "", title, flags=re.IGNORECASE)
+            title = re.sub(r"Giveaway", "", title, flags=re.IGNORECASE)
+            title = re.sub(r"\(Epic Games\)", "", title, flags=re.IGNORECASE)
+            title = title.strip()
+
+            embed = discord.Embed(
+                title=title,
+                description=game_info["description"][:200] + "..." if len(game_info["description"]) > 200 else game_info["description"],
+                color=embed_color,
+                timestamp=datetime.now(timezone.utc)
+            )
+
+            embed.url = game_info["store_url"]
+
+            if game_info["banner_image"]:
+                embed.set_image(url=game_info["banner_image"])
+
+            if game_info["thumbnail_image"]:
+                embed.set_thumbnail(url=game_info["thumbnail_image"])
+
+            # 🔥 Mostrar precio original correctamente
+            original_price = game_info.get("original_price", "N/A")
+            if original_price == "N/A" or original_price == "":
+                original_price = "Gratis"
+
+            embed.add_field(
+                name="💰 Precio",
+                value=f"~~{original_price}~~ **¡100% GRATIS!** 🎉",
+                inline=False
+            )
+
+            # 🔥 Mostrar fechas correctamente
+            date_info = ""
+            if game_info.get("start_date"):
+                start_ts = int(game_info["start_date"].timestamp())
+                date_info += f"**Inicio:** <t:{start_ts}:d> a las <t:{start_ts}:t>\n"
+
+            if game_info.get("end_date"):
+                end_ts = int(game_info["end_date"].timestamp())
+                date_info += f"**Fin:** <t:{end_ts}:d> a las <t:{end_ts}:t>"
+
+            if date_info:
+                embed.add_field(
+                    name="📅 Período de oferta",
+                    value=date_info,
+                    inline=False
+                )
+
+            embed.add_field(
+                name="🔗 Reclamar juego",
+                value=f"[Haz clic aquí para reclamarlo]({game_info['store_url']})",
+                inline=False
+            )
+
+            embed.set_footer(
+                text="Epic Games Store - Juego 100% Gratuito",
+                icon_url="https://cdn2.unrealengine.com/egs-logo-600x600-d83916b1f170.png"
+            )
+
+            return embed
+
+        except Exception as e:
+            print(f"[Epic Games Embed] Error: {e}")
+            return None
 
     @commands.command(name="steamfree", aliases=["steamgratis"], help="Muestra las ofertas destacadas en Steam (85% a 100% descuento).")
     async def steam_free_games(self, ctx):
@@ -798,7 +938,7 @@ class Steam(commands.Cog):
         async with ctx.typing():
             query_encoded = urllib.parse.quote(juego_nombre)
             url = f"https://store.steampowered.com/api/storesearch/?term={query_encoded}&l=spanish&cc={cc}"
-            
+
             try:
                 async with aiohttp.ClientSession() as session:
                     async with session.get(url) as response:
@@ -822,7 +962,7 @@ class Steam(commands.Cog):
             game_name = game.get("name")
             tiny_image = game.get("tiny_image")
             metascore = game.get("metascore")
-            
+
             header_image = f"https://cdn.akamai.steamstatic.com/steam/apps/{game_id}/header.jpg"
             store_url = f"https://store.steampowered.com/app/{game_id}"
 
@@ -844,7 +984,7 @@ class Steam(commands.Cog):
             if price_data:
                 initial = price_data.get("initial")
                 final = price_data.get("final")
-                
+
                 if initial == final:
                     price_text = f"**Precio:** {format_price(final, currency)}"
                     embed_color = 0x1b2838
@@ -866,18 +1006,18 @@ class Steam(commands.Cog):
                 color=embed_color,
                 timestamp=datetime.now(timezone.utc)
             )
-            
+
             embed.set_image(url=header_image)
             if tiny_image:
                 embed.set_thumbnail(url=tiny_image)
 
             embed.add_field(name="🖥️ Plataformas", value=platforms_str, inline=True)
-            
+
             if metascore:
                 embed.add_field(name="🏆 Metascore", value=f"⭐ {metascore}/100", inline=True)
             else:
                 embed.add_field(name="🏆 Metascore", value="N/A", inline=True)
-                
+
             embed.add_field(name="🆔 AppID", value=str(game_id), inline=True)
 
             embed.set_footer(
@@ -885,55 +1025,34 @@ class Steam(commands.Cog):
                 icon_url="https://upload.wikimedia.org/wikipedia/commons/c/c1/Steam_Logo.png"
             )
 
-            await ctx.send(content=f"🎮 **Resultado para:** `{juego_nombre}`\n{store_url}", embed=embed)
+            await ctx.send(allowed_mentions=discord.AllowedMentions.none(), content=f"🎮 **Resultado para:** `{juego_nombre}`\n{store_url}", embed=embed)
 
-    @commands.command(name="steamdebug", help="[DEBUG] Muestra todas las ofertas de Steam desde GamerPower")
-    async def steam_debug(self, ctx):
+    @commands.command(name="epicfree", aliases=["epicgratis"], help="Muestra los juegos actualmente 100% GRATIS en Epic Games Store.")
+    async def epic_free_games(self, ctx):
+        """
+        Comando principal para mostrar juegos gratis actuales.
+        Es solo consulta: no marca ofertas como anunciadas.
+        """
         async with ctx.typing():
-            await ctx.send("🔍 Buscando ofertas en GamerPower para Steam...")
-            
-            url = "https://www.gamerpower.com/api/giveaways"
-            
-            async with aiohttp.ClientSession() as session:
-                async with session.get(url, timeout=15) as response:
-                    if response.status == 200:
-                        data = await response.json()
-                        
-                        if isinstance(data, list) and data:
-                            mensaje = "**📊 Ofertas de Steam según GamerPower:**\n\n"
-                            contador = 0
-                            
-                            for game in data:
-                                platform = game.get("platforms", "").lower()
-                                if "steam" not in platform:
-                                    continue
-                                
-                                status = game.get("status", "Unknown")
-                                if status.lower() != "active":
-                                    continue
-                                    
-                                title = game.get("title", "Sin título")
-                                worth = game.get("worth", "N/A")
-                                end_date = game.get("end_date", "N/A")
-                                
-                                contador += 1
-                                mensaje += f"**{contador}.** {title}\n"
-                                mensaje += f"   • Precio: {worth}\n"
-                                mensaje += f"   • Fin: {end_date}\n\n"
-                                
-                                if len(mensaje) > 1800:
-                                    await ctx.send(mensaje)
-                                    mensaje = ""
-                            
-                            if mensaje:
-                                await ctx.send(mensaje)
-                            
-                            await ctx.send(f"✅ Total de ofertas encontradas: {contador}")
-                        else:
-                            await ctx.send("❌ No se encontraron ofertas en GamerPower")
-                    else:
-                        await ctx.send(f"❌ Error en GamerPower: {response.status}")
+            await ctx.send("🔍 Buscando juegos 100% GRATIS en Epic Games Store...")
+
+            free_games, query_ok = await self._fetch_epic_free_games()
+
+            if not query_ok:
+                await ctx.send("❌ No pude consultar las fuentes de Epic en este momento.")
+                return
+
+            if not free_games:
+                await ctx.send("🔍 Actualmente no hay juegos 100% GRATIS disponibles.")
+                return
+
+            await ctx.send(f"🎁 **¡{len(free_games)} juegos 100% GRATIS disponibles!**")
+
+            for game in free_games:
+                embed = await self.create_epic_embed(game)
+                if embed:
+                    await ctx.send(embed=embed)
 
 
 async def setup(bot):
-    await bot.add_cog(Steam(bot))
+    await bot.add_cog(Ofertas(bot))
