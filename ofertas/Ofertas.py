@@ -13,7 +13,7 @@ from discord.ext import commands, tasks
 
 from Games.Games import transaction
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("discord.miku.ofertas")
 
 
 def configured_channel():
@@ -58,9 +58,26 @@ class Ofertas(commands.Cog):
         self._price_cache = {}
         self._appid_cache = {}
 
-    async def cog_load(self):
-        if configured_channel():
-            self.detector.start()
+    @commands.Cog.listener()
+    async def on_ready(self):
+        if configured_channel() and not self.detector.is_running():
+            self.detector.start()  # Primera vuelta inmediata, luego cada hora.
+
+    @commands.Cog.listener()
+    async def on_guild_channel_create(self, channel):
+        if self.bot.is_ready() and channel_for(channel.guild) == channel:
+            await self.scan([channel])
+
+    @commands.Cog.listener()
+    async def on_guild_channel_update(self, before, after):
+        if before.name != after.name:
+            await self.on_guild_channel_create(after)
+
+    @commands.Cog.listener()
+    async def on_guild_join(self, guild):
+        channel = channel_for(guild)
+        if self.bot.is_ready() and channel:
+            await self.scan([channel])
 
     def cog_unload(self):
         self.detector.cancel()
@@ -77,17 +94,24 @@ class Ofertas(commands.Cog):
         await self.bot.wait_until_ready()
         channels = [c for g in self.bot.guilds if (c := channel_for(g))]
         if channels:
-            await asyncio.gather(self.publish("Steam", channels), self.publish("Epic", channels))
+            await self.scan(channels)
+        else:
+            logger.warning("No encontré un canal de ofertas único. Comprueba OFERTAS_CANAL.")
+
+    async def scan(self, channels, stores=("Steam", "Epic")):
+        logger.info("Revisando %s en %d canal(es)", ", ".join(stores), len(channels))
+        return await asyncio.gather(*(self.publish(store, channels) for store in stores))
 
     async def publish(self, store, channels):
         try:
             fetch = self._fetch_steam_games if store == "Steam" else self._fetch_epic_free_games
             games, ok = await fetch()
             if not ok:
-                return
+                return f"{store}: consulta fallida."
         except Exception:
             logger.exception("Consulta fallida de %s", store)
-            return
+            return f"{store}: consulta fallida."
+        sent = errors = 0
         for game in games:
             try:
                 if store == "Steam":
@@ -101,8 +125,10 @@ class Ofertas(commands.Cog):
                     date = end.date().isoformat() if end else game["id"]
                     key = f"epic:{self._normalize_title(game['title'])}:{date}"
                 if not embed:
+                    errors += 1
                     continue
             except Exception:
+                errors += 1
                 logger.exception("Oferta inválida de %s", store)
                 continue
             for channel in channels:
@@ -116,15 +142,25 @@ class Ofertas(commands.Cog):
                         await asyncio.to_thread(delivery, server, key, "retry")
                         raise
                     await asyncio.to_thread(delivery, server, key, "sent")
+                    sent += 1
                 except Exception:
+                    errors += 1
                     logger.exception("Error al anunciar %s en %s", store, channel.id)
+
+        summary = f"{store}: {len(games)} ofertas activas, {sent} avisos nuevos, {errors} errores."
+        logger.info(summary)
+        return summary
+
+    async def check_now(self, ctx, *stores):
+        async with ctx.typing():
+            results = await self.scan([ctx.channel], stores)
+            await ctx.send("\n".join(results))
 
     @commands.command(name="ofertas")
     @commands.cooldown(1, 60, commands.BucketType.guild)
     async def ofertas(self, ctx):
-        """Consulta las dos tiendas sin modificar los avisos automáticos."""
-        await self.steam_free_games(ctx)
-        await self.epic_free_games(ctx)
+        """Revisa ambas tiendas y anuncia solo promociones nuevas."""
+        await self.check_now(ctx, "Steam", "Epic")
 
     @staticmethod
     def _normalize_title_for_match(text):
@@ -887,48 +923,15 @@ class Ofertas(commands.Cog):
             print(f"[Epic Games Embed] Error: {e}")
             return None
 
-    @commands.command(name="steamfree", aliases=["steamgratis"], help="Muestra las ofertas destacadas en Steam (85% a 100% descuento).")
+    @commands.command(name="steamfree", aliases=["steamgratis"])
     async def steam_free_games(self, ctx):
-        """
-        Comando manual para listar ofertas destacadas.
-        Es solo consulta: no marca ofertas como anunciadas.
-        """
-        async with ctx.typing():
-            await ctx.send("🔍 Buscando ofertas destacadas en Steam...")
+        """Busca nuevos descuentos verificados del 85 al 100 % en Steam."""
+        await self.check_now(ctx, "Steam")
 
-            giveaways, query_ok = await self._fetch_steam_games()
-
-            if not query_ok:
-                await ctx.send("❌ No pude consultar GamerPower en este momento.")
-                return
-
-            if not giveaways:
-                await ctx.send("🔍 Actualmente no hay ofertas destacadas verificadas en Steam.")
-                return
-
-            gratis = sum(
-                1
-                for game in giveaways
-                if game.get("is_free") and game.get("discount_percent") == 100
-            )
-
-            await ctx.send(
-                f"🎁 **¡{len(giveaways)} ofertas destacadas disponibles en Steam!** "
-                f"({gratis} juegos 100% GRATIS)"
-            )
-
-            for game in giveaways:
-                discount = game.get("discount_percent")
-                is_free = bool(game.get("is_free")) and discount == 100
-                embed, _ = await self.clean_giveaway_embed(
-                    game.get("raw_data", {}),
-                    discount,
-                    True,
-                    is_free,
-                    appid=game.get("appid"),
-                )
-                if embed:
-                    await ctx.send(embed=embed)
+    @commands.command(name="epicfree", aliases=["epicgratis"])
+    async def epic_free_games(self, ctx):
+        """Busca nuevos juegos gratis de Epic."""
+        await self.check_now(ctx, "Epic")
 
     @commands.command(name="juegos", aliases=["juego", "precio"], help="Busca el precio y estado de un juego en Steam. Uso: !juegos [nombre del juego]")
     async def query_game_price(self, ctx, *, juego_nombre: str = None):
@@ -1030,33 +1033,6 @@ class Ofertas(commands.Cog):
             )
 
             await ctx.send(allowed_mentions=discord.AllowedMentions.none(), content=f"🎮 **Resultado para:** `{juego_nombre}`\n{store_url}", embed=embed)
-
-    @commands.command(name="epicfree", aliases=["epicgratis"], help="Muestra los juegos actualmente 100% GRATIS en Epic Games Store.")
-    async def epic_free_games(self, ctx):
-        """
-        Comando principal para mostrar juegos gratis actuales.
-        Es solo consulta: no marca ofertas como anunciadas.
-        """
-        async with ctx.typing():
-            await ctx.send("🔍 Buscando juegos 100% GRATIS en Epic Games Store...")
-
-            free_games, query_ok = await self._fetch_epic_free_games()
-
-            if not query_ok:
-                await ctx.send("❌ No pude consultar las fuentes de Epic en este momento.")
-                return
-
-            if not free_games:
-                await ctx.send("🔍 Actualmente no hay juegos 100% GRATIS disponibles.")
-                return
-
-            await ctx.send(f"🎁 **¡{len(free_games)} juegos 100% GRATIS disponibles!**")
-
-            for game in free_games:
-                embed = await self.create_epic_embed(game)
-                if embed:
-                    await ctx.send(embed=embed)
-
 
 async def setup(bot):
     await bot.add_cog(Ofertas(bot))
