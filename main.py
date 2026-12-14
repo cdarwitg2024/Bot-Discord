@@ -2,7 +2,7 @@ import os
 from pathlib import Path
 
 import discord
-from aiohttp import web
+from webserver import keep_alive
 from discord.ext import commands
 from dotenv import load_dotenv
 import Resumen
@@ -16,34 +16,7 @@ intents.message_content = True
 intents.voice_states = False
 
 
-def health_app(client):
-    async def health(request):
-        ready = client.is_ready() and not client.is_closed()
-        return web.Response(text="online" if ready else "offline", status=200 if ready else 503)
-
-    app = web.Application()
-    app.router.add_get("/", health)
-    app.router.add_get("/health", health)
-    return app
-
-
-class MikuBot(commands.Bot):
-    runner = None
-
-    async def setup_hook(self):
-        if os.getenv("RENDER") or os.getenv("PORT"):
-            self.runner = web.AppRunner(health_app(self), access_log=None)
-            await self.runner.setup()
-            await web.TCPSite(self.runner, "0.0.0.0", int(os.getenv("PORT", "10000"))).start()
-
-    async def close(self):
-        if self.runner:
-            await self.runner.cleanup()
-            self.runner = None
-        await super().close()
-
-
-bot = MikuBot(command_prefix="!", intents=intents)
+bot = commands.Bot(command_prefix="!", intents=intents)
 Chat.register(bot)
 bot.add_command(Resumen.resumen)
 bot.add_command(Reuniones.reunion)
@@ -81,7 +54,11 @@ def main():
     if Games.backend() == "supabase":
         with Games.transaction() as db:
             db.execute("SELECT 1 FROM perfiles LIMIT 1")
-    bot.run(token)
+    if os.getenv("RENDER") or os.getenv("PORT"):
+        with keep_alive(bot):
+            bot.run(token)
+    else:
+        bot.run(token)
 
 
 if __name__ == "__main__":
